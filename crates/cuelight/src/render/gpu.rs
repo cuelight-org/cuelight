@@ -8,12 +8,13 @@ use super::{
 };
 use crate::engine::{Engine, ResolvedLayer, ResolvedShape};
 use cuelight_core::Error;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::HashSet;
 use vello::kurbo::{Affine, Circle, Join, Rect, Shape, Stroke};
-use vello::peniko::{Brush, Color, Extend, ImageQuality};
+use vello::peniko::{Brush, Color, Extend, ImageAlphaType, ImageQuality};
 use vello::wgpu;
-use vello_gpu::{Image, ImageId, ImageSource, PaintType, PixelMetadata, Pixmap, Tint, TintMode};
+use vello_gpu::{
+    Image, ImageSource, PaintType, TextureBindings, TextureId, TextureRegion, Tint, TintMode,
+};
 
 /// How finely curves are flattened where `vello_gpu` takes a path for a
 /// shape, as the classic renderer does internally.
@@ -29,8 +30,11 @@ pub struct GpuRenderer {
     /// The image cache the classic renderer keeps, reused for what it
     /// prepares (downscaled images, sheet cells, text rasters, fonts).
     images: ImageCache,
-    /// Pixels already in `vello_gpu`'s atlas, by the blob they came from.
-    uploaded: HashMap<u64, ImageId>,
+    /// A texture for each of the prepared pixels drawn so far, bound under
+    /// the id of the blob they came from.
+    textures: TextureBindings,
+    /// The blobs that have a texture.
+    uploaded: HashSet<u64>,
     target: Option<Target>,
 }
 
@@ -67,7 +71,8 @@ impl GpuRenderer {
             queue,
             adapter: info,
             images: ImageCache::new(),
-            uploaded: HashMap::new(),
+            textures: TextureBindings::new(),
+            uploaded: HashSet::new(),
             target: None,
         })
     }
@@ -83,9 +88,7 @@ impl GpuRenderer {
         let size = show.size.map(|n| u16::try_from(n).unwrap_or(u16::MAX));
         let items = engine.resolved_layers()?;
         if self.target.as_ref().is_none_or(|t| t.size != size) {
-            self.target = Some(Target::new(&self.device, size));
-            // A new renderer has an empty atlas.
-            self.uploaded.clear();
+            self.target = Some(Target::new(&self.device, &self.queue, size));
         }
         let mut encoder = self
             .device
@@ -103,11 +106,11 @@ impl GpuRenderer {
         let mut draw = Draw {
             engine,
             images: &mut self.images,
+            textures: &mut self.textures,
             uploaded: &mut self.uploaded,
             device: &self.device,
             queue: &self.queue,
-            encoder: &mut encoder,
-            target,
+            resources: &mut target.resources,
         };
         // Blended items, a run of them at a time, go into groups by overlap
         // (see `Group`); everything else is drawn as it comes.
@@ -122,23 +125,18 @@ impl GpuRenderer {
             }
         }
         draw.run(&mut scene, run);
-        let render_size = vello_gpu::RenderSize {
-            width: size[0],
-            height: size[1],
-        };
         target
             .renderer
             .render(
                 &scene,
                 &mut target.resources,
-                &self.device,
-                &self.queue,
                 &mut encoder,
-                &render_size,
-                &target.view,
-                Some(&target.depth),
-                &vello_gpu::TextureBindings::new(),
-                vello_gpu::TargetInit::Clear(vello_gpu::ClearSettings::default()),
+                vello_gpu::RenderTarget {
+                    view: &target.view,
+                    depth_view: Some(&target.depth),
+                },
+                &self.textures,
+                vello_gpu::RenderOptions::default(),
             )
             .map_err(|e| RenderError::Vello(format!("{e:?}")))?;
         let mut frame = target.read_back(&self.device, &self.queue, encoder)?;
@@ -148,10 +146,11 @@ impl GpuRenderer {
 }
 
 impl Target {
-    fn new(device: &wgpu::Device, size: [u16; 2]) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, size: [u16; 2]) -> Self {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let (renderer, resources) = vello_gpu::Renderer::new(
             device,
+            queue,
             &vello_gpu::RenderTargetConfig {
                 format,
                 width: size[0],
@@ -174,13 +173,10 @@ impl Target {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let depth = vello_gpu::Renderer::create_depth_texture_view(
-            device,
-            &vello_gpu::RenderSize {
-                width: size[0],
-                height: size[1],
-            },
-        );
+        let depth = renderer.create_depth_texture_view(&vello_gpu::RenderSize {
+            width: size[0],
+            height: size[1],
+        });
         let bytes_per_row =
             (u32::from(size[0]) * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -261,11 +257,11 @@ impl Target {
 struct Draw<'a> {
     engine: &'a Engine,
     images: &'a mut ImageCache,
-    uploaded: &'a mut HashMap<u64, ImageId>,
+    textures: &'a mut TextureBindings,
+    uploaded: &'a mut HashSet<u64>,
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
-    encoder: &'a mut wgpu::CommandEncoder,
-    target: &'a mut Target,
+    resources: &'a mut vello_gpu::Resources,
 }
 
 impl Draw<'_> {
@@ -315,30 +311,55 @@ impl Draw<'_> {
         }
     }
 
-    /// The atlas id of prepared pixels, uploaded the first time they are
-    /// drawn.
-    fn image(&mut self, data: &vello::peniko::ImageData) -> ImageId {
+    /// The texture of prepared pixels, made the first time they are
+    /// drawn. `vello_gpu` samples it as it is, so the pixels go in with
+    /// their color already multiplied by their alpha.
+    fn image(&mut self, data: &vello::peniko::ImageData) -> TextureId {
         let key = data.data.id();
-        if let Some(id) = self.uploaded.get(&key) {
-            return *id;
+        let id = TextureId(key);
+        if !self.uploaded.insert(key) {
+            return id;
         }
-        let pixmap = Arc::new(Pixmap::from_parts(
-            data.data.data().to_vec(),
-            u16::try_from(data.width).unwrap_or(u16::MAX),
-            u16::try_from(data.height).unwrap_or(u16::MAX),
-            PixelMetadata {
-                may_have_transparency: true,
-                alpha_type: data.alpha_type,
-            },
-        ));
-        let id = self.target.renderer.upload_image(
-            &mut self.target.resources,
-            self.device,
-            self.queue,
-            self.encoder,
-            &pixmap,
+        let mut pixels = data.data.data().to_vec();
+        if data.alpha_type == ImageAlphaType::Alpha {
+            for [r, g, b, a] in pixels.as_chunks_mut::<4>().0 {
+                let a = u16::from(*a);
+                for c in [r, g, b] {
+                    *c = ((u16::from(*c) * a + 127) / 255) as u8;
+                }
+            }
+        }
+        let size = wgpu::Extent3d {
+            width: data.width.max(1),
+            height: data.height.max(1),
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("cuelight-gpu-image"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        if data.width > 0 && data.height > 0 {
+            self.queue.write_texture(
+                texture.as_image_copy(),
+                &pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(data.width * 4),
+                    rows_per_image: None,
+                },
+                size,
+            );
+        }
+        self.textures.insert(
+            id,
+            texture.create_view(&wgpu::TextureViewDescriptor::default()),
         );
-        self.uploaded.insert(key, id);
         id
     }
 
@@ -463,14 +484,14 @@ impl Draw<'_> {
                     scene.set_paint(Color::from_rgba8(r, g, b, (alpha * 255.0).round() as u8));
                     scene.set_stroke(Stroke::new(width * 2.0).with_join(Join::Round));
                     let _ = scene
-                        .glyph_run(&mut self.target.resources, &font)
+                        .glyph_run(self.resources, &font)
                         .font_size(size as f32)
                         .atlas_cache(true)
                         .stroke_glyphs(run());
                 }
                 scene.set_paint(color);
                 let _ = scene
-                    .glyph_run(&mut self.target.resources, &font)
+                    .glyph_run(self.resources, &font)
                     .font_size(size as f32)
                     .atlas_cache(true)
                     .fill_glyphs(run());
@@ -587,10 +608,10 @@ struct Group {
     items: Vec<ResolvedLayer>,
 }
 
-/// A brush drawing pixels already in the atlas.
-fn atlas(id: ImageId) -> Image {
+/// A brush drawing the pixels of a texture.
+fn atlas(id: TextureId) -> Image {
     Image {
-        image: ImageSource::opaque_id(id),
+        image: ImageSource::external_texture(id, TextureRegion::Full, true),
         sampler: vello::peniko::ImageSampler::default(),
     }
 }
