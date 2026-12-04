@@ -45,7 +45,8 @@ jobs:
       # (10.0.19041.5794), and crash here whether built with MSVC or mingw.
       # It is fixed in the redistributable, which Microsoft publishes for
       # exactly this and which passes all of them. So CI fetches that and
-      # puts it beside the test binaries, where Windows looks first.
+      # puts it beside the test binaries, where Windows looks first. The
+      # tests are built first, so that it lands wherever cargo put them.
       #
       # Deliberately not pinned. If a later release brings the fault back
       # we would rather find out here, on a run that names the rasteriser
@@ -55,6 +56,11 @@ jobs:
       #
       # Fetched at build time and never committed or shipped: the package
       # may not be redistributed.
+      - name: Build the tests
+        shell: bash
+        run: |
+          cargo test --workspace --all-features --no-run
+          cargo test --workspace --exclude cuelight-player --no-default-features --no-run
       - name: Software rasteriser the render tests can survive
         if: runner.os == 'Windows'
         shell: pwsh
@@ -63,13 +69,14 @@ jobs:
           $dll = Get-ChildItem -Recurse -Filter d3d10warp.dll warp |
                  Where-Object { $_.FullName -match 'win-x64|\\x64\\' } | Select-Object -First 1
           if (-not $dll) { throw 'no x64 d3d10warp.dll in the package' }
-          # Beside the test binaries, and beside the tools the tests run
-          # (cuelight-render lives one level up): Windows looks next to
-          # the executable first.
-          New-Item -ItemType Directory -Force -Path target/debug/deps | Out-Null
-          Copy-Item $dll.FullName target/debug/deps -Force
-          Copy-Item $dll.FullName target/debug -Force
-          Write-Host "WARP $((Get-Item $dll.FullName).VersionInfo.FileVersion) in place"
+          # Beside every executable that was built, the test binaries and
+          # the tools the tests run alike: Windows looks next to the
+          # executable first.
+          $dirs = Get-ChildItem -Recurse -Filter *.exe target/debug |
+                  ForEach-Object { $_.DirectoryName } | Sort-Object -Unique
+          if (-not $dirs) { throw 'no executables under target/debug' }
+          foreach ($dir in $dirs) { Copy-Item $dll.FullName $dir -Force }
+          Write-Host "WARP $((Get-Item $dll.FullName).VersionInfo.FileVersion) beside the executables in $(@($dirs).Count) folders"
       - name: Test (all features, includes schema drift check)
         run: cargo test --workspace --all-features
       - name: Test (no default features)
