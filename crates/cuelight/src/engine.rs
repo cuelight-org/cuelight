@@ -1573,7 +1573,6 @@ impl Engine {
     /// showing the character it stands on and the one coming after it,
     /// slid by how far between the two it is. A cell whose character is
     /// not on the ring shows nothing.
-    #[allow(clippy::too_many_arguments)]
     /// Only the cells of the first `shown` characters are drawn; the
     /// rest stay empty.
     #[allow(clippy::too_many_arguments)]
